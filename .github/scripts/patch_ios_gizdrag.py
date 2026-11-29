@@ -17,9 +17,18 @@ patch_ios_nav.py.
 That is deliberate - a press at touch-down started `view3d.select` and turned
 every one-finger drag into a box-select instead of orbiting the view.  But it
 also makes gizmos impossible to drag: `wm_handlers_do_gizmo_handler` reaches
-`GIZMOGROUP_OT_gizmo_tweak` from a **LEFTMOUSE press** and from nothing else, and
-`gizmo_tweak_invoke` then needs a MOUSEMOVE stream to drive the transform.  No
-press, no tweak.  It is not a subtle bug, it is an unreachable code path.
+`GIZMOGROUP_OT_gizmo_tweak` from a **LEFTMOUSE press** and from nothing else.
+
+v15 got the press out but the handle still would not move.  Why:
+`gizmo_tweak_invoke()` reads `gzmap->gzmap_context.highlight` and returns
+`OPERATOR_CANCELLED` the moment it is null - it never re-hit-tests.  v15 sent
+`CURSOR_MOVE` immediately before `LEFT_BUTTON_DOWN`, and that CURSOR_MOVE makes
+`wm_handlers_do_gizmo_handler` run `wm_gizmomap_highlight_find()` again.  When
+that second hit-test does not land on the same gizmo the highlight is cleared,
+so the press that follows has nothing to tweak.  Symptom exactly matches what
+was reported: the handle lights up (the touch-down hit-test worked) but dragging
+it does nothing, and the view does not orbit either because `iosptr_moved` was
+already set to keep MIDDLEMOUSE out of the way.
 
 What this does
 --------------
@@ -30,19 +39,20 @@ else nothing changes - taps are still clicks, one-finger drags still orbit.
 "Went down on a gizmo handle" is answered by Blender, not guessed here:
 `wm_handlers_do_gizmo_handler` already hit-tests the cursor against the gizmo
 maps on every MOUSEMOVE (that is what makes the handle highlight under the
-mouse).  It now also publishes the result -
+mouse).  It now also publishes the result, plus a sequence number -
 
     ghost_ios_gizmo_hover  1 when a gizmo was under the cursor
     ghost_ios_hover_xy     where that hit-test happened
+    ghost_ios_hover_seq    bumped on every hit-test
 
-and the touch layer compares that position with the touch-down point, so a stale
-value from the last hover cannot fire.
+and the touch layer waits until the sequence has moved past the value recorded
+at touch-down.  Without that wait the first finger move can read the previous
+gesture's hover, which is how a stale hit can fire.
 
-The press is emitted at `iosptr_start`, not at the current point: Blender found
-the highlight at the touch-down position, and `gizmo_tweak_invoke` re-uses that
-highlight instead of hit-testing again.  It is also why the decision is taken on
-the *first* move rather than at touch-down - the CURSOR_MOVE sent at touch-down
-is only processed by the main loop afterwards, so the flag is one event young.
+The press is sent **without** a preceding CURSOR_MOVE (v16): the highlight set
+by the touch-down move is exactly the one `gizmo_tweak_invoke` wants, and a
+second hit-test can only take it away.  The press therefore carries the
+touch-down coordinates, which is where Blender found the handle.
 
 Idempotent: guarded by the IOS-GZDRAG marker.
 """
@@ -57,7 +67,7 @@ MARK = "IOS-GZDRAG"
 WIN = "intern/ghost/intern/GHOST_WindowIOS.mm"
 WMEV = "source/blender/windowmanager/intern/wm_event_system.cc"
 
-# --- 1. GHOST: the two globals Blender writes and this file reads -----------
+# --- 1. GHOST: the globals Blender writes and this file reads ---------------
 STATE_OLD = """/* IOS-PTR: state */
 /* IOS-PTR: state of the tap driven by the view touch callbacks. */
 static BOOL iosptr_down = NO;
@@ -73,12 +83,19 @@ STATE_NEW = """/* IOS-GZDRAG: hit-test hand-off from source/blender/windowmanage
 extern "C" {
 int ghost_ios_gizmo_hover = 0;
 int ghost_ios_hover_xy[2] = {0, 0};
+unsigned int ghost_ios_hover_seq = 0;
 }
 
 """ + STATE_OLD + """
 /* IOS-GZDRAG: a LEFTMOUSE press went out from the touch layer and its release
  * has not been sent yet.  ONE per touch, never set for taps. */
-static BOOL iosptr_left_active = NO;"""
+static BOOL iosptr_left_active = NO;
+/* IOS-GZDRAG: the press waits until the hover flag belongs to THIS touch, and
+ * is sent on its own so the gizmo handler cannot re-hit-test and drop the
+ * highlight that `gizmo_tweak_invoke` is about to read. */
+static BOOL iosptr_gz_done = NO;
+static int iosptr_gz_wait = 0;
+static unsigned int iosptr_hover_seq_at_down = 0;"""
 
 # --- 2. reset on touch-down -------------------------------------------------
 DOWN_OLD = """    iosptr_down = YES;
@@ -90,9 +107,12 @@ DOWN_NEW = """    iosptr_down = YES;
     iosptr_moved = NO;
     iosptr_drag_active = NO;
     iosptr_left_active = NO;
+    iosptr_gz_done = NO;
+    iosptr_gz_wait = 3;
+    iosptr_hover_seq_at_down = ghost_ios_hover_seq;
     iosptr_token = (uintptr_t)iosptr_touch;"""
 
-# --- 3. the decision, taken on the first move ------------------------------
+# --- 3. the decision, taken on every move until it fires --------------------
 FIRST_OLD = """  if (phase == 1) {
     iosptr_last = iosptr_p;"""
 
@@ -101,37 +121,48 @@ FIRST_NEW = """  if (phase == 1) {
 
     /* IOS-GZDRAG: was the finger put down on a gizmo handle?
      *
-     * Decided once, on the first move, because the CURSOR_MOVE that went out at
-     * touch-down is processed by Blender afterwards - reading the flag at
-     * touch-down would read the previous frame's hover.
-     *
-     * A 30 px radius guards against a leftover hover from somewhere else on
-     * screen: the gizmo handler simply does not run while the pointer is over a
-     * panel, so its last value can be old. */
-    if (!iosptr_moved && !iosptr_left_active && !iosptr_drag_active &&
-        (ghost_ios_gizmo_hover != 0))
-    {
-      const CGFloat iosptr_gdx = CGFloat(ghost_ios_hover_xy[0]) - iosptr_start.x;
-      const CGFloat iosptr_gdy = CGFloat(ghost_ios_hover_xy[1]) - iosptr_start.y;
-      if (((iosptr_gdx * iosptr_gdx) + (iosptr_gdy * iosptr_gdy)) < 900.0f) {
-        iosptr_left_active = YES;
-        /* Also marks the gesture as "not a tap", which keeps the click on
-         * release and the 14 px MIDDLEMOUSE drag out of the way. */
-        iosptr_moved = YES;
-        /* Press at the touch-down point: that is where Blender highlighted the
-         * handle, and `gizmo_tweak_invoke` re-uses the highlight without
-         * hit-testing again.  The following CURSOR_MOVE (this same batch has
-         * not been flushed yet) then supplies the first delta. */
-        UserInputEvent iosptr_press(&iosptr_start, nullptr, nullptr, false);
-        iosptr_press.add_event(UserInputEvent::EventTypes::CURSOR_MOVE);
-        iosptr_press.add_event(UserInputEvent::EventTypes::LEFT_BUTTON_DOWN);
-        [self generateUserInputEvents:iosptr_press];
+     * The CURSOR_MOVE that went out at touch-down is processed by the main loop
+     * afterwards, so the flag has to be read once the sequence has moved past
+     * the value it had at touch-down.  `iosptr_gz_wait` bounds the wait: if the
+     * gizmo handler never runs (pointer over a panel, no gizmo group), the
+     * gesture must still be allowed to become an orbit. */
+    if (!iosptr_gz_done && !iosptr_left_active && !iosptr_drag_active) {
+      if ((ghost_ios_hover_seq == iosptr_hover_seq_at_down) && (iosptr_gz_wait > 0)) {
+        iosptr_gz_wait--;
         fprintf(stdout,
-                "[IOSPTR] gizmo-press xy=%.0f,%.0f hover=%d,%d\\n",
+                "[IOSPTR] gz-wait seq=%u wait=%d\\n",
+                ghost_ios_hover_seq,
+                iosptr_gz_wait);
+      }
+      else {
+        iosptr_gz_done = YES;
+        fprintf(stdout,
+                "[IOSPTR] gz-probe hover=%d h=%d,%d s=%.0f,%.0f seq=%u\\n",
+                ghost_ios_gizmo_hover,
+                ghost_ios_hover_xy[0],
+                ghost_ios_hover_xy[1],
                 iosptr_start.x,
                 iosptr_start.y,
-                ghost_ios_hover_xy[0],
-                ghost_ios_hover_xy[1]);
+                ghost_ios_hover_seq);
+        if (ghost_ios_gizmo_hover != 0) {
+          iosptr_left_active = YES;
+          /* Also marks the gesture as "not a tap", which keeps the click on
+           * release and the 14 px MIDDLEMOUSE orbit out of the way. */
+          iosptr_moved = YES;
+          /* No CURSOR_MOVE here on purpose: the highlight from touch-down is
+           * already the one `gizmo_tweak_invoke` reads, and re-sending it makes
+           * the gizmo handler hit-test again - if that one misses, the press
+           * finds a null highlight and is cancelled. */
+          UserInputEvent iosptr_press(&iosptr_start, nullptr, nullptr, false);
+          iosptr_press.add_event(UserInputEvent::EventTypes::LEFT_BUTTON_DOWN);
+          [self generateUserInputEvents:iosptr_press];
+          fprintf(stdout,
+                  "[IOSPTR] gizmo-press s=%.0f,%.0f h=%d,%d\\n",
+                  iosptr_start.x,
+                  iosptr_start.y,
+                  ghost_ios_hover_xy[0],
+                  ghost_ios_hover_xy[1]);
+        }
       }
     }"""
 
@@ -179,7 +210,7 @@ CANCEL_NEW = """    if (iosptr_left_active) {
 
 # --- 6. build tag -----------------------------------------------------------
 TAG_OLD = '  iosdbg_slot(7, "V14 tapclick middrag dedupe350");'
-TAG_NEW = '  iosdbg_slot(7, "V15 tapclick middrag gzdrag");'
+TAG_NEW = '  iosdbg_slot(7, "V15 tapclick middrag gzdrag V16seq");'
 
 # --- 7. WM: declare the globals -------------------------------------------
 DECL_OLD = """#if defined(__APPLE__)
@@ -196,6 +227,7 @@ DECL_NEW = DECL_OLD + """
 extern "C" {
 extern int ghost_ios_gizmo_hover;
 extern int ghost_ios_hover_xy[2];
+extern unsigned int ghost_ios_hover_seq;
 }
 #endif"""
 
@@ -208,13 +240,59 @@ PUB_NEW = """    wm_gizmomap_highlight_handled(gzmap);
 #if defined(__APPLE__)
     /* IOS-GZDRAG: hand the hit-test result to the iOS touch layer.  `gz` is the
      * gizmo that `wm_gizmomap_highlight_find` just found under the cursor, and
-     * `event->xy` is where it found it - the same bottom-left-origin pixel
-     * space the touch layer works in. */
+     * `event->xy` is where it found it.  The sequence number lets the touch
+     * layer wait for the hit-test that belongs to its own gesture instead of
+     * reading a leftover from the previous one. */
     ghost_ios_gizmo_hover = (gz != nullptr) ? 1 : 0;
     if (gz != nullptr) {
       ghost_ios_hover_xy[0] = event->xy[0];
       ghost_ios_hover_xy[1] = event->xy[1];
     }
+    ghost_ios_hover_seq++;
+
+    /* Only on a change of state: this runs for every mouse-move, logging each
+     * one would bury the rest of the log.  `mval` is region-relative, so the
+     * pair (xy, mval) shows whether the coordinate space is what the touch
+     * layer assumes. */
+    {
+      static const wmGizmo *iosgz_last = nullptr;
+      if (gz != iosgz_last) {
+        printf("[IOSGZ] hl xy=%d,%d mval=%d,%d gz=%p part=%d\\n",
+               event->xy[0],
+               event->xy[1],
+               event->mval[0],
+               event->mval[1],
+               (const void *)gz,
+               part);
+        fflush(stdout);
+        iosgz_last = gz;
+      }
+    }
+#endif
+  }"""
+
+# --- 9. WM: log the press arriving (did the tweak path get entered?) -------
+PRESS_OLD = """  if (gz && ISMOUSE(event->type) && event->val == KM_PRESS) {
+    /* Remove any tooltips on mouse down. #83589 */
+    WM_tooltip_clear(C, CTX_wm_window(C));
+  }"""
+
+PRESS_NEW = """  if (gz && ISMOUSE(event->type) && event->val == KM_PRESS) {
+    /* Remove any tooltips on mouse down. #83589 */
+    WM_tooltip_clear(C, CTX_wm_window(C));
+
+#if defined(__APPLE__)
+    /* IOS-GZDRAG: the touch layer only sends a press when it believes a handle
+     * is under the finger, so this line appearing means the press reached the
+     * gizmo handler with a live highlight. */
+    printf("[IOSGZ] press xy=%d,%d mval=%d,%d gz=%p part=%d\\n",
+           event->xy[0],
+           event->xy[1],
+           event->mval[0],
+           event->mval[1],
+           (const void *)gz,
+           gz->highlight_part);
+    fflush(stdout);
 #endif
   }"""
 
@@ -254,6 +332,7 @@ def main() -> int:
         [
             (DECL_OLD, DECL_NEW, "declarations"),
             (PUB_OLD, PUB_NEW, "publish"),
+            (PRESS_OLD, PRESS_NEW, "press log"),
         ],
         "wm",
     )
