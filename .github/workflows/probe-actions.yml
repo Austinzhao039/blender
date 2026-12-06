@@ -1,0 +1,11 @@
+name: probe-actions
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - name: hello
+        run: echo "actions alive"
