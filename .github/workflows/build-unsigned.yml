@@ -151,7 +151,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          for s in patch_ios_gizmo.py patch_ios_input.py patch_ios_nav.py patch_ios_navops.py patch_ios_debug.py patch_ios_pointer.py patch_ios_probe.py patch_ios_keyboard.py patch_ios_files.py patch_ios_wheel.py patch_ios_preset.py patch_ios_lang.py patch_ios_savepref.py patch_ios_keymap.py patch_ios_opfind.py patch_ios_keymap_c.py patch_ios_qprobe.py patch_ios_kmio.py patch_ios_kcset.py patch_ios_pencil.py patch_ios_cursorpos.py patch_ios_gizdrag.py; do
+          for s in patch_ios_gizmo.py patch_ios_input.py patch_ios_nav.py patch_ios_navops.py patch_ios_debug.py patch_ios_pointer.py patch_ios_probe.py patch_ios_keyboard.py patch_ios_files.py patch_ios_wheel.py patch_ios_preset.py patch_ios_lang.py patch_ios_savepref.py patch_ios_keymap.py patch_ios_opfind.py patch_ios_keymap_c.py patch_ios_qprobe.py patch_ios_kmio.py patch_ios_kcset.py patch_ios_pencil.py patch_ios_cursorpos.py patch_ios_gizdrag.py patch_ios_devmode_c.py; do
             curl -fsSL --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 20 \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github.raw" \
@@ -172,6 +172,7 @@ jobs:
           python3 /tmp/patch_ios_debug.py
           python3 /tmp/patch_ios_pointer.py
           python3 /tmp/patch_ios_probe.py
+          python3 /tmp/patch_ios_devmode_c.py
           python3 /tmp/patch_ios_keyboard.py
           python3 /tmp/patch_ios_files.py
           python3 /tmp/patch_ios_wheel.py
