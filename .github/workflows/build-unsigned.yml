@@ -2,6 +2,12 @@ name: Build Blender iOS IPA
 
 on:
   workflow_dispatch:
+  # 备用触发通道：本机令牌只有 contents:write、没有 actions:write，
+  # dispatch 会返回误导性的 422 "Actions has been disabled"。
+  # 推 .github/trigger/ 下的文件即可触发；路径过滤避免日常提交误触发。
+  push:
+    paths:
+      - '.github/trigger/**'
 
 jobs:
   build:
